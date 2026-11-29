@@ -288,6 +288,15 @@ class RecentEventView(BaseModel):
     generation: int
 
 
+class ForwardingStatsView(BaseModel):
+    max_concurrency: int = Field(..., description="可配置的转发并发上限")
+    in_flight: int = Field(..., description="当前占用转发名额的请求数")
+    waiting: int = Field(..., description="当前排队等待名额的请求数")
+    peak_in_flight: int = Field(..., description="自上次重置以来同时在途请求峰值")
+    peak_waiting: int = Field(..., description="自上次重置以来排队请求峰值")
+    acquired_total: int = Field(..., description="自上次重置以来拿到名额的总次数")
+
+
 class StatusResponse(BaseModel):
     generation: int
     ready_addresses: list[str]
@@ -296,9 +305,20 @@ class StatusResponse(BaseModel):
     active_subscription: SubscriptionView | None
     pending_resync: PendingResyncView | None
     counters: dict[str, int]
+    forwarding: ForwardingStatsView
     selections: dict[str, int]
     round_robin_cursor: int
     recent_events: list[RecentEventView]
+
+
+class ForwardResult(BaseModel):
+    """转发成功的响应；``waited_s`` 为排队等名额 + 选路所花时间。"""
+
+    selected: str
+    rotation_index: int
+    generation: int
+    waited_s: float
+    upstream: dict
 
 
 class ResetResponse(BaseModel):

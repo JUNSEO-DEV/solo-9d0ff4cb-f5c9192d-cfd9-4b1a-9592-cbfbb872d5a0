@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -9,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .forwarder import UpstreamError, forward_get
+from .forwarder import UpstreamError, forward_get, make_client
 from .schemas import (
     AbortResyncResponse,
     BatchRequest,
@@ -17,6 +18,7 @@ from .schemas import (
     DisconnectResponse,
     EventsRequest,
     EventsResponse,
+    ForwardResult,
     ResetRequest,
     ResetResponse,
     ResyncStartRequest,
@@ -28,8 +30,27 @@ from .service import DrillError, RoutingService, parse_initial_slices
 
 DEFAULT_TIMEOUT = float(os.environ.get("DRILL_FORWARD_TIMEOUT", "2.0"))
 FORWARD_PATH = os.environ.get("DRILL_FORWARD_PATH", "/")
+# Slot count for in-flight upstream calls.  Configurable so a drill can prove
+# that a wider limit still bounds concurrency.
+FORWARD_CONCURRENCY = int(os.environ.get("DRILL_FORWARD_CONCURRENCY", "4"))
 
-service = RoutingService()
+service = RoutingService(forward_concurrency=FORWARD_CONCURRENCY)
+
+
+def queue_timeout() -> float:
+    try:
+        return max(0.0, float(os.environ.get("DRILL_QUEUE_TIMEOUT", "0")))
+    except ValueError:
+        return 0.0
+
+
+def admission_delay() -> float:
+    """Optional drill delay between taking a slot and reading the table."""
+    try:
+        return max(0.0, float(os.environ.get("DRILL_ADMISSION_DELAY", "0")))
+    except ValueError:
+        return 0.0
+
 
 DESCRIPTION = """
 用一个 FastAPI 服务演练 Kubernetes 重新分片时的本地转发：
@@ -42,7 +63,11 @@ DESCRIPTION = """
   到齐后一次性换表；
 * 断开的订阅如果迟到提交事件，会被拒绝且不影响转发。
 
-`GET /` 是转发入口，`GET /status` 可观察当前表、轮询游标和各计数器。
+转发名额（`DRILL_FORWARD_CONCURRENCY`，默认 4）只约束转发 `GET /`；
+分片更新、`/status`、`/docs` 都不占名额，所以慢后端占满名额时仍可提交
+EndpointSlice 增量事件并立刻从 `/status` 查到新表。满额时 `GET /` 先排队，
+拿到名额后才按**当时**的表选路；等待期间换表，排队请求会发往新表的目标。
+`/status` 的 `forwarding` 字段给出上限、在途、排队数与峰值。
 """
 
 
@@ -58,9 +83,16 @@ def _seed_from_env() -> None:
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     _seed_from_env()
-    yield
+    # A fresh client per event loop; closing it also clears waiters left over
+    # from a previous loop so they cannot strand slots in the next one.
+    app.state.upstream = make_client(DEFAULT_TIMEOUT)
+    try:
+        yield
+    finally:
+        await app.state.upstream.aclose()
+        service.limiter.discard_waiters()
 
 
 app = FastAPI(
@@ -82,50 +114,104 @@ async def _drill_error_handler(_: Request, exc: DrillError) -> JSONResponse:
 # ---------------------------------------------------------------- forwarding
 
 
+def _selection_response(selection: dict, result: dict) -> dict:
+    return {
+        "selected": selection["address"],
+        "rotation_index": selection["index"],
+        "generation": selection["generation"],
+        "waited_s": selection["waited_s"],
+        "upstream": result["body"],
+    }
+
+
+def _no_ready_response(generation: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "no ready endpoint",
+            "code": "no_ready_endpoint",
+            "generation": generation,
+        },
+    )
+
+
 @app.get(
     "/",
-    summary="转发 GET 到就绪后端",
+    summary="转发 GET 到就绪后端（满额时先排队等名额）",
     tags=["forward"],
     responses={
-        200: {"description": "转发成功，返回后端 JSON"},
-        503: {"description": "没有就绪地址（或刚选中的后端不可用）"},
+        200: {"model": ForwardResult, "description": "转发成功，返回后端 JSON"},
+        503: {"description": "没有就绪地址（或选中的后端不可用）"},
         502: {"description": "选中的后端返回错误响应"},
+        504: {"description": "等待转发名额超时（DRILL_QUEUE_TIMEOUT）"},
     },
 )
-def forward(request: Request):
-    selection = service.select()
-    if selection is None:
+async def forward(request: Request):
+    limiter = service.limiter
+    started = asyncio.get_running_loop().time()
+
+    # Wait for a slot before reading the table.  A request that queued while
+    # the old table was live is dispatched on whatever table is current when
+    # it gets a slot, so a mid-wait switch sends it to the new target.
+    timeout = queue_timeout()
+    acquired = False
+    try:
+        if timeout > 0:
+            await asyncio.wait_for(limiter.acquire(), timeout)
+        else:
+            await limiter.acquire()
+        acquired = True
+    except TimeoutError:
+        # ``wait_for`` cancelled the waiter; the limiter removed it from the
+        # queue and no slot was handed out, so nothing needs releasing.
         return JSONResponse(
-            status_code=503,
+            status_code=504,
             content={
-                "detail": "no ready endpoint",
-                "code": "no_ready_endpoint",
+                "detail": "timed out waiting for a forwarding slot",
+                "code": "forward_queue_timeout",
                 "generation": service.generation,
             },
         )
 
     try:
-        result = forward_get(selection["address"], FORWARD_PATH, DEFAULT_TIMEOUT)
-    except UpstreamError as exc:
-        service.record_forward_upstream_error()
-        status = 502 if exc.status_code is not None else 503
-        return JSONResponse(
-            status_code=status,
-            content={
-                "detail": str(exc),
-                "code": "upstream_error",
-                "selected": selection["address"],
-                "generation": selection["generation"],
-            },
-        )
+        delay = admission_delay()
+        if delay > 0:
+            # Drill-only: widens the "slot taken, table not yet read" window so
+            # the mid-wait table switch can be observed deterministically.
+            await asyncio.sleep(delay)
 
-    service.record_forward_ok()
-    return {
-        "selected": selection["address"],
-        "rotation_index": selection["index"],
-        "generation": selection["generation"],
-        "upstream": result["body"],
-    }
+        selection = service.select()
+        if selection is None:
+            # select() already counted forward_no_ready.
+            return _no_ready_response(service.generation)
+        selection["waited_s"] = round(asyncio.get_running_loop().time() - started, 3)
+
+        try:
+            result = await forward_get(
+                request.app.state.upstream, selection["address"], FORWARD_PATH
+            )
+        except UpstreamError as exc:
+            service.record_forward_upstream_error()
+            status = 502 if exc.status_code is not None else 503
+            return JSONResponse(
+                status_code=status,
+                content={
+                    "detail": str(exc),
+                    "code": "upstream_error",
+                    "selected": selection["address"],
+                    "generation": selection["generation"],
+                },
+            )
+
+        service.record_forward_ok()
+        return _selection_response(selection, result)
+    except asyncio.CancelledError:
+        # Client went away while this request held a slot; still give it back.
+        service.record_forward_cancelled()
+        raise
+    finally:
+        if acquired:
+            limiter.release()
 
 
 # -------------------------------------------------------------- subscription

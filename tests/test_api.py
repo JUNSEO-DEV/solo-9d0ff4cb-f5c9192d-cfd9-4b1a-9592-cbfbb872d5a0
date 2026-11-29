@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,11 +13,11 @@ import app.main as main
 @pytest.fixture()
 def client(monkeypatch):
     """Fresh app state per test; outbound forwarding is stubbed (no network)."""
-    monkeypatch.setattr(main.service, "reset", main.service.reset)
+    monkeypatch.setenv("DRILL_QUEUE_TIMEOUT", "0")
     main.service.reset()
     calls: list[str] = []
 
-    def fake_forward_get(address: str, path: str, timeout: float) -> dict:
+    async def fake_forward_get(client, address: str, path: str) -> dict:
         calls.append(address)
         return {"status_code": 200, "body": {"backend": address}}
 
@@ -353,3 +355,245 @@ def test_reset_clears_state(client):
     assert response.status_code == 200
     assert ready(client) == []
     assert client.get("/status").json()["active_subscription"] is None
+
+
+# ------------------------------------------------- forwarding slots / queueing
+
+
+def test_status_exposes_forwarding_limit_and_slots(client):
+    seed(client, upsert("s1", (A, True)))
+    client.get("/")
+
+    forwarding = client.get("/status").json()["forwarding"]
+    assert forwarding["max_concurrency"] == main.service.limiter.capacity
+    assert forwarding["in_flight"] == 0  # returned after the response
+    assert forwarding["acquired_total"] == 1
+    assert client.get("/status").json()["counters"]["forward_cancelled"] == 0
+
+
+def test_slow_backend_blocks_forwarding_only_not_updates_or_status(client, monkeypatch):
+    """The reported bug: with slots saturated by slow backends, a pending
+    incremental update must still be applied and visible in /status."""
+    capacity = main.service.limiter.capacity
+    seed(client, upsert("demo-slice-a", (A, True), (B, True)))
+    session_id = client.get("/status").json()["active_subscription"]["session_id"]
+    started = threading.Event()
+    release = threading.Event()
+    held = 0
+
+    async def slow_forward_get(client, address: str, path: str) -> dict:
+        nonlocal held
+        held += 1
+        started.set()
+        await asyncio.to_thread(release.wait, 10)
+        return {"status_code": 200, "body": {"backend": address}}
+
+    monkeypatch.setattr(main, "forward_get", slow_forward_get)
+
+    responses: list = []
+
+    def occupy() -> None:
+        responses.append(client.get("/"))
+
+    threads = [threading.Thread(target=occupy) for _ in range(capacity)]
+    for thread in threads:
+        thread.start()
+    assert started.wait(5)
+    # Wait until every slot is held by an upstream call.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if held == capacity:
+            break
+        time.sleep(0.01)
+    assert held == capacity
+
+    try:
+        status = client.get("/status").json()
+        assert status["forwarding"]["in_flight"] == capacity
+        assert status["forwarding"]["max_concurrency"] == capacity
+
+        queued: list = []
+        waiter = threading.Thread(target=lambda: queued.append(client.get("/")))
+        waiter.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if client.get("/status").json()["forwarding"]["waiting"] >= 1:
+                break
+            time.sleep(0.01)
+        assert client.get("/status").json()["forwarding"]["waiting"] == 1
+
+        # Control plane is unaffected while every slot is busy: the incremental
+        # update lands and /status shows the new table immediately.
+        update = client.post(
+            f"/subscription/{session_id}/events",
+            json={"events": [upsert("demo-slice-a", (A, True))]},
+        )
+        assert update.status_code == 200, update.text
+        assert update.json()["ready_addresses"] == [A]
+        assert client.get("/status").json()["ready_addresses"] == [A]
+
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        waiter.join(5)
+        assert len(responses) == capacity
+        assert all(response.status_code == 200 for response in responses)
+    finally:
+        release.set()
+
+    # Queued request was served after the slow ones finished, on the new table.
+    assert queued and queued[0].status_code == 200
+    assert queued[0].json()["selected"] == A
+    status = client.get("/status").json()
+    assert status["forwarding"]["in_flight"] == 0
+    assert status["forwarding"]["waiting"] == 0
+    assert status["counters"]["forward_ok"] == capacity + 1
+
+
+def test_failed_upstream_returns_its_slot(client, monkeypatch):
+    from app.forwarder import UpstreamError
+
+    seed(client, upsert("s1", (A, True)))
+
+    async def failing_forward_get(client, address: str, path: str) -> dict:
+        raise UpstreamError(f"timeout calling {address}", status_code=None)
+
+    monkeypatch.setattr(main, "forward_get", failing_forward_get)
+    assert client.get("/").status_code == 503
+    assert client.get("/status").json()["forwarding"]["in_flight"] == 0
+
+    # A real HTTP error path (502) must also release the slot.
+    async def bad_status_forward_get(client, address: str, path: str) -> dict:
+        raise UpstreamError("upstream returned HTTP 500", status_code=500)
+
+    monkeypatch.setattr(main, "forward_get", bad_status_forward_get)
+    assert client.get("/").status_code == 502
+    status = client.get("/status").json()
+    assert status["forwarding"]["in_flight"] == 0
+    assert status["counters"]["forward_upstream_error"] == 2
+
+    # The slot is usable again after both failures.
+    async def ok_forward_get(client, address: str, path: str) -> dict:
+        return {"status_code": 200, "body": {"backend": address}}
+
+    monkeypatch.setattr(main, "forward_get", ok_forward_get)
+    assert client.get("/").status_code == 200
+    assert client.get("/status").json()["counters"]["forward_ok"] == 1
+
+
+def test_queue_timeout_returns_504_without_leaking_a_slot(client, monkeypatch):
+    monkeypatch.setenv("DRILL_QUEUE_TIMEOUT", "0.2")
+    capacity = main.service.limiter.capacity
+    seed(client, upsert("s1", (A, True)))
+    release = threading.Event()
+    held = 0
+    admitted = threading.Event()
+
+    async def slow_forward_get(client, address: str, path: str) -> dict:
+        nonlocal held
+        held += 1
+        admitted.set()
+        await asyncio.to_thread(release.wait, 10)
+        return {"status_code": 200, "body": {"backend": address}}
+
+    monkeypatch.setattr(main, "forward_get", slow_forward_get)
+    threads = [threading.Thread(target=lambda: client.get("/")) for _ in range(capacity)]
+    for thread in threads:
+        thread.start()
+    assert admitted.wait(5)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and held < capacity:
+            time.sleep(0.01)
+        assert held == capacity
+
+        response = client.get("/")
+        assert response.status_code == 504
+        assert response.json()["code"] == "forward_queue_timeout"
+
+        status = client.get("/status").json()
+        assert status["forwarding"]["in_flight"] == capacity
+        assert status["forwarding"]["waiting"] == 0
+
+        release.set()
+        for thread in threads:
+            thread.join(5)
+    finally:
+        release.set()
+
+    # The timed-out waiter never took a slot, so capacity is intact afterwards.
+    status = client.get("/status").json()
+    assert status["forwarding"]["in_flight"] == 0
+    assert status["forwarding"]["acquired_total"] == capacity
+    assert client.get("/").status_code == 200
+
+
+def test_queued_request_uses_table_current_at_dispatch(client, monkeypatch):
+    """Wait for a slot, switch A -> B while queued, then dispatch to B.
+
+    Also checks the other half of the contract: a request already sent to A
+    finishes normally even though the table no longer lists A.
+    """
+    monkeypatch.setenv("DRILL_ADMISSION_DELAY", "0.3")
+    capacity = main.service.limiter.capacity
+    seed(client, upsert("s1", (A, True)))
+    session_id = client.get("/status").json()["active_subscription"]["session_id"]
+
+    # The table has a single address, so every selection is A until it is changed.
+    sent_to: list[str] = []
+
+    async def slow_a_forward_get(client, address: str, path: str) -> dict:
+        sent_to.append(address)
+        await asyncio.sleep(0.5)  # already-dispatched request is slow to finish
+        return {"status_code": 200, "body": {"backend": address}}
+
+    monkeypatch.setattr(main, "forward_get", slow_a_forward_get)
+
+    results: list = []
+
+    def occupy() -> None:
+        results.append(client.get("/"))
+
+    threads = [threading.Thread(target=occupy) for _ in range(capacity)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status = client.get("/status").json()
+        if status["forwarding"]["in_flight"] == capacity and len(sent_to) == capacity:
+            break
+        time.sleep(0.01)
+    assert client.get("/status").json()["forwarding"]["in_flight"] == capacity
+    assert len(sent_to) == capacity and set(sent_to) == {A}
+
+    queued_result: list = []
+    waiter = threading.Thread(target=lambda: queued_result.append(client.get("/")))
+    waiter.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if client.get("/status").json()["forwarding"]["waiting"] >= 1:
+            break
+        time.sleep(0.01)
+    assert client.get("/status").json()["forwarding"]["waiting"] == 1
+
+    # While the queued request is parked, the table switches A -> B.
+    update = client.post(
+        f"/subscription/{session_id}/events",
+        json={"events": [upsert("s1", (B, True))]},
+    )
+    assert update.status_code == 200
+    assert update.json()["ready_addresses"] == [B]
+
+    for thread in threads:
+        thread.join(10)
+    waiter.join(10)
+
+    # The requests already sent to A completed normally.
+    assert len(results) == capacity
+    assert all(response.status_code == 200 for response in results)
+    assert all(response.json()["selected"] == A for response in results)
+    # The request that queued during the switch was dispatched to B.
+    assert queued_result[0].status_code == 200
+    assert queued_result[0].json()["selected"] == B
+    assert queued_result[0].json()["waited_s"] > 0
+    assert B in sent_to

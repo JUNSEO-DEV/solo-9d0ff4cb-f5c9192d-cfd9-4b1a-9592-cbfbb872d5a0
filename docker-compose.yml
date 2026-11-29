@@ -9,8 +9,13 @@ services:
       BACKEND_NAME: backend-a
       BACKEND_ID: a
       BACKEND_COLOR: blue
+      # 应答延时（秒）：可在 .env 里设 DRILL_BACKEND_DELAY=2 让两台都变慢
+      DRILL_BACKEND_DELAY: "${DRILL_BACKEND_DELAY:-0}"
     expose:
       - "9000"
+    ports:
+      # 仅绑定回环：供宿主机上的 scripts/demo.sh 调用 /admin/delay
+      - "127.0.0.1:9101:9000"
     healthcheck:
       test:
         - CMD
@@ -30,8 +35,12 @@ services:
       BACKEND_NAME: backend-b
       BACKEND_ID: b
       BACKEND_COLOR: green
+      DRILL_BACKEND_DELAY: "${DRILL_BACKEND_DELAY:-0}"
     expose:
       - "9000"
+    ports:
+      # 仅绑定回环：供宿主机上的 scripts/demo.sh 调用 /admin/delay
+      - "127.0.0.1:9102:9000"
     healthcheck:
       test:
         - CMD
@@ -57,7 +66,11 @@ services:
         [{"name":"demo-slice-a","endpoints":[
           {"address":"http://backend-a:9000","ready":true},
           {"address":"http://backend-b:9000","ready":true}]}]
-      DRILL_FORWARD_TIMEOUT: "2.0"
+      DRILL_FORWARD_TIMEOUT: "${DRILL_FORWARD_TIMEOUT:-10}"
+      # 转发并发上限：慢后端占满它时，只有 GET / 排队；更新与 /status 不受影响
+      DRILL_FORWARD_CONCURRENCY: "${DRILL_FORWARD_CONCURRENCY:-4}"
+      # 等待名额的超时（0 = 一直等）
+      DRILL_QUEUE_TIMEOUT: "${DRILL_QUEUE_TIMEOUT:-0}"
     ports:
       - "8000:8000"
     healthcheck:

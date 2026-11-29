@@ -9,6 +9,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from .limiter import ForwardLimiter
 from .registry import Endpoint, RoundRobin, Slice, Snapshot, build_snapshot
 from .schemas import SliceEventIn, SliceIn
 
@@ -79,7 +80,7 @@ class RoutingService:
     either the whole old table or the whole new one.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, forward_concurrency: int = 4) -> None:
         self._lock = threading.RLock()
         self._slices: dict[str, Slice] = {}
         self._snapshot: Snapshot = build_snapshot([])
@@ -90,11 +91,13 @@ class RoutingService:
         self._pending: PendingResync | None = None
 
         self._rr = RoundRobin()
+        self._limiter = ForwardLimiter(forward_concurrency)
         self._counters: Counter[str] = Counter(
             {
                 "forward_ok": 0,
                 "forward_upstream_error": 0,
                 "forward_no_ready": 0,
+                "forward_cancelled": 0,
                 "events_applied": 0,
                 "events_rejected": 0,
                 "resync_committed": 0,
@@ -354,6 +357,14 @@ class RoutingService:
         with self._lock:
             self._counters["forward_upstream_error"] += 1
 
+    def record_forward_cancelled(self) -> None:
+        with self._lock:
+            self._counters["forward_cancelled"] += 1
+
+    @property
+    def limiter(self) -> ForwardLimiter:
+        return self._limiter
+
     # --------------------------------------------------------------- admin
 
     def seed(self, slices: list[SliceIn], source: str) -> None:
@@ -378,6 +389,7 @@ class RoutingService:
             self._active_session_id = None
             self._pending = None
             self._rr = RoundRobin()
+            self._limiter.reset_stats()
             self._selections.clear()
             self._counters.clear()
             self._counters.update(
@@ -385,6 +397,7 @@ class RoutingService:
                     "forward_ok": 0,
                     "forward_upstream_error": 0,
                     "forward_no_ready": 0,
+                    "forward_cancelled": 0,
                     "events_applied": 0,
                     "events_rejected": 0,
                     "resync_committed": 0,
@@ -452,6 +465,7 @@ class RoutingService:
                     else None
                 ),
                 "counters": dict(self._counters),
+                "forwarding": self._limiter.stats(),
                 "selections": dict(self._selections),
                 "round_robin_cursor": self._rr.cursor,
                 "recent_events": list(self._events),
